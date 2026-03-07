@@ -2,11 +2,12 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const sqlite3 = require('sqlite3').verbose();
-
-require('dotenv').config();
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = 3000;
+const JWT_SECRET = 'votre_secret_tres_long_et_securise_2026';
 
 // Middleware
 app.use(cors());
@@ -14,19 +15,32 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 // Database
-const db = new sqlite3.Database(process.env.DB_PATH);
+const db = new sqlite3.Database('./gestion_spa.db');
 
 // Création des tables
 db.serialize(() => {
+    // Table utilisateurs (basée sur les sections)
+    db.run(`CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        section_nom TEXT UNIQUE NOT NULL,
+        password TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`);
+
     db.run(`CREATE TABLE IF NOT EXISTS sections (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        nom TEXT UNIQUE NOT NULL
+        nom TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id),
+        UNIQUE(nom, user_id)
     )`);
 
     db.run(`CREATE TABLE IF NOT EXISTS operations (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        nom TEXT UNIQUE NOT NULL,
-        description TEXT
+        nom TEXT NOT NULL,
+        description TEXT,
+        user_id INTEGER NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id)
     )`);
 
     db.run(`CREATE TABLE IF NOT EXISTS employes (
@@ -34,8 +48,11 @@ db.serialize(() => {
         nom_famille TEXT NOT NULL,
         prenom TEXT NOT NULL,
         telephone TEXT,
+        localite TEXT,
         operation_id INTEGER,
-        FOREIGN KEY (operation_id) REFERENCES operations(id)
+        user_id INTEGER NOT NULL,
+        FOREIGN KEY (operation_id) REFERENCES operations(id),
+        FOREIGN KEY (user_id) REFERENCES users(id)
     )`);
 
     db.run(`CREATE TABLE IF NOT EXISTS affectations (
@@ -45,10 +62,13 @@ db.serialize(() => {
         present INTEGER DEFAULT 0,
         mission TEXT,
         motif TEXT,
+        localite TEXT,
         section_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
         FOREIGN KEY (employe_id) REFERENCES employes(id),
         FOREIGN KEY (section_id) REFERENCES sections(id),
-        UNIQUE(employe_id, date, section_id)
+        FOREIGN KEY (user_id) REFERENCES users(id),
+        UNIQUE(employe_id, date, section_id, user_id)
     )`);
 
     db.run(`CREATE TABLE IF NOT EXISTS historique_spa (
@@ -56,124 +76,252 @@ db.serialize(() => {
         date TEXT NOT NULL,
         section_id INTEGER NOT NULL,
         contenu TEXT NOT NULL,
+        format TEXT DEFAULT 'txt',
+        user_id INTEGER NOT NULL,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY (section_id) REFERENCES sections(id)
+        FOREIGN KEY (section_id) REFERENCES sections(id),
+        FOREIGN KEY (user_id) REFERENCES users(id)
     )`);
 });
 
-// Routes API
-app.get('/api/health', (req, res) => {
-    res.json({ status: 'OK', message: 'Serveur opérationnel' });
+// ==================== MIDDLEWARE AUTH ====================
+const verifyToken = (req, res, next) => {
+    const token = req.headers['authorization']?.split(' ')[1];
+    
+    if (!token) {
+        return res.status(401).json({ error: 'Token requis' });
+    }
+    
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        req.userId = decoded.id;
+        req.sectionNom = decoded.sectionNom;
+        next();
+    } catch (error) {
+        return res.status(401).json({ error: 'Token invalide' });
+    }
+};
+
+// ==================== AUTHENTIFICATION ====================
+app.post('/api/register', (req, res) => {
+    const { section_nom, password } = req.body;
+    
+    if (!section_nom || !password) {
+        return res.status(400).json({ error: 'Nom de section et mot de passe requis' });
+    }
+    
+    // Hasher le mot de passe
+    const hashedPassword = bcrypt.hashSync(password, 10);
+    
+    db.run(
+        'INSERT INTO users (section_nom, password) VALUES (?, ?)',
+        [section_nom, hashedPassword],
+        function(err) {
+            if (err) {
+                if (err.message.includes('UNIQUE')) {
+                    return res.status(409).json({ error: 'Cette section existe déjà' });
+                }
+                return res.status(500).json({ error: err.message });
+            }
+            
+            // Créer une section par défaut avec le même nom
+            db.run(
+                'INSERT INTO sections (nom, user_id) VALUES (?, ?)',
+                [section_nom, this.lastID],
+                (err2) => {
+                    if (err2) {
+                        console.log('Erreur création section par défaut:', err2);
+                    }
+                }
+            );
+            
+            const token = jwt.sign(
+                { id: this.lastID, section_nom }, 
+                JWT_SECRET, 
+                { expiresIn: '30d' }
+            );
+            
+            res.json({ 
+                id: this.lastID, 
+                section_nom, 
+                token,
+                message: 'Inscription réussie' 
+            });
+        }
+    );
+});
+
+app.post('/api/login', (req, res) => {
+    const { section_nom, password } = req.body;
+    
+    if (!section_nom || !password) {
+        return res.status(400).json({ error: 'Nom de section et mot de passe requis' });
+    }
+    
+    db.get('SELECT * FROM users WHERE section_nom = ?', [section_nom], (err, user) => {
+        if (err) return res.status(500).json({ error: err.message });
+        if (!user) return res.status(404).json({ error: 'Section non trouvée' });
+        
+        const validPassword = bcrypt.compareSync(password, user.password);
+        if (!validPassword) {
+            return res.status(401).json({ error: 'Mot de passe incorrect' });
+        }
+        
+        const token = jwt.sign(
+            { id: user.id, section_nom: user.section_nom }, 
+            JWT_SECRET, 
+            { expiresIn: '30d' }
+        );
+        
+        res.json({
+            id: user.id,
+            section_nom: user.section_nom,
+            token
+        });
+    });
 });
 
 // ==================== SECTIONS ====================
-app.get('/api/sections', (req, res) => {
-    db.all('SELECT * FROM sections ORDER BY nom', [], (err, rows) => {
-        if (err) {
-            res.status(500).json({ error: err.message });
-            return;
+app.get('/api/sections', verifyToken, (req, res) => {
+    db.all(
+        'SELECT * FROM sections WHERE user_id = ? ORDER BY nom', 
+        [req.userId], 
+        (err, rows) => {
+            if (err) {
+                res.status(500).json({ error: err.message });
+                return;
+            }
+            res.json(rows);
         }
-        res.json(rows);
-    });
+    );
 });
 
-app.post('/api/sections', (req, res) => {
+app.post('/api/sections', verifyToken, (req, res) => {
     const { nom } = req.body;
     if (!nom) {
         res.status(400).json({ error: 'Le nom est requis' });
         return;
     }
-    db.run('INSERT INTO sections (nom) VALUES (?)', [nom], function(err) {
-        if (err) {
-            res.status(500).json({ error: err.message });
-            return;
+    db.run(
+        'INSERT INTO sections (nom, user_id) VALUES (?, ?)', 
+        [nom, req.userId], 
+        function(err) {
+            if (err) {
+                res.status(500).json({ error: err.message });
+                return;
+            }
+            res.json({ id: this.lastID, nom });
         }
-        res.json({ id: this.lastID, nom });
-    });
+    );
 });
 
-app.put('/api/sections/:id', (req, res) => {
+app.put('/api/sections/:id', verifyToken, (req, res) => {
     const { nom } = req.body;
     const { id } = req.params;
-    db.run('UPDATE sections SET nom = ? WHERE id = ?', [nom, id], function(err) {
-        if (err) {
-            res.status(500).json({ error: err.message });
-            return;
+    db.run(
+        'UPDATE sections SET nom = ? WHERE id = ? AND user_id = ?', 
+        [nom, id, req.userId], 
+        function(err) {
+            if (err) {
+                res.status(500).json({ error: err.message });
+                return;
+            }
+            res.json({ id, nom });
         }
-        res.json({ id, nom });
-    });
+    );
 });
 
-app.delete('/api/sections/:id', (req, res) => {
+app.delete('/api/sections/:id', verifyToken, (req, res) => {
     const { id } = req.params;
-    db.run('DELETE FROM sections WHERE id = ?', [id], function(err) {
-        if (err) {
-            res.status(500).json({ error: err.message });
-            return;
+    db.run(
+        'DELETE FROM sections WHERE id = ? AND user_id = ?', 
+        [id, req.userId], 
+        function(err) {
+            if (err) {
+                res.status(500).json({ error: err.message });
+                return;
+            }
+            res.json({ message: 'Section supprimée' });
         }
-        res.json({ message: 'Section supprimée' });
-    });
+    );
 });
 
 // ==================== OPERATIONS ====================
-app.get('/api/operations', (req, res) => {
-    db.all('SELECT * FROM operations ORDER BY nom', [], (err, rows) => {
-        if (err) {
-            res.status(500).json({ error: err.message });
-            return;
+app.get('/api/operations', verifyToken, (req, res) => {
+    db.all(
+        'SELECT * FROM operations WHERE user_id = ? ORDER BY nom', 
+        [req.userId], 
+        (err, rows) => {
+            if (err) {
+                res.status(500).json({ error: err.message });
+                return;
+            }
+            res.json(rows);
         }
-        res.json(rows);
-    });
+    );
 });
 
-app.post('/api/operations', (req, res) => {
+app.post('/api/operations', verifyToken, (req, res) => {
     const { nom, description } = req.body;
     if (!nom) {
         res.status(400).json({ error: 'Le nom est requis' });
         return;
     }
-    db.run('INSERT INTO operations (nom, description) VALUES (?, ?)', [nom, description || ''], function(err) {
-        if (err) {
-            res.status(500).json({ error: err.message });
-            return;
+    db.run(
+        'INSERT INTO operations (nom, description, user_id) VALUES (?, ?, ?)', 
+        [nom, description || '', req.userId], 
+        function(err) {
+            if (err) {
+                res.status(500).json({ error: err.message });
+                return;
+            }
+            res.json({ id: this.lastID, nom, description });
         }
-        res.json({ id: this.lastID, nom, description });
-    });
+    );
 });
 
-app.put('/api/operations/:id', (req, res) => {
+app.put('/api/operations/:id', verifyToken, (req, res) => {
     const { nom, description } = req.body;
     const { id } = req.params;
-    db.run('UPDATE operations SET nom = ?, description = ? WHERE id = ?', [nom, description || '', id], function(err) {
-        if (err) {
-            res.status(500).json({ error: err.message });
-            return;
+    db.run(
+        'UPDATE operations SET nom = ?, description = ? WHERE id = ? AND user_id = ?', 
+        [nom, description || '', id, req.userId], 
+        function(err) {
+            if (err) {
+                res.status(500).json({ error: err.message });
+                return;
+            }
+            res.json({ id, nom, description });
         }
-        res.json({ id, nom, description });
-    });
+    );
 });
 
-app.delete('/api/operations/:id', (req, res) => {
+app.delete('/api/operations/:id', verifyToken, (req, res) => {
     const { id } = req.params;
-    db.run('DELETE FROM operations WHERE id = ?', [id], function(err) {
-        if (err) {
-            res.status(500).json({ error: err.message });
-            return;
+    db.run(
+        'DELETE FROM operations WHERE id = ? AND user_id = ?', 
+        [id, req.userId], 
+        function(err) {
+            if (err) {
+                res.status(500).json({ error: err.message });
+                return;
+            }
+            res.json({ message: 'Opération supprimée' });
         }
-        res.json({ message: 'Opération supprimée' });
-    });
+    );
 });
 
 // ==================== EMPLOYES ====================
-app.get('/api/employes', (req, res) => {
+app.get('/api/employes', verifyToken, (req, res) => {
     const { operation_id } = req.query;
     let query = `SELECT e.*, o.nom as operation_nom 
                  FROM employes e 
-                 LEFT JOIN operations o ON e.operation_id = o.id`;
-    let params = [];
+                 LEFT JOIN operations o ON e.operation_id = o.id
+                 WHERE e.user_id = ?`;
+    let params = [req.userId];
     
     if (operation_id) {
-        query += ' WHERE e.operation_id = ?';
+        query += ' AND e.operation_id = ?';
         params.push(operation_id);
     }
     
@@ -188,49 +336,49 @@ app.get('/api/employes', (req, res) => {
     });
 });
 
-app.post('/api/employes', (req, res) => {
-    const { nom_famille, prenom, telephone, operation_id } = req.body;
+app.post('/api/employes', verifyToken, (req, res) => {
+    const { nom_famille, prenom, telephone, localite, operation_id } = req.body;
     if (!nom_famille || !prenom) {
         res.status(400).json({ error: 'Nom et prénom requis' });
         return;
     }
     db.run(
-        'INSERT INTO employes (nom_famille, prenom, telephone, operation_id) VALUES (?, ?, ?, ?)',
-        [nom_famille.toUpperCase(), prenom, telephone || '', operation_id || null],
+        'INSERT INTO employes (nom_famille, prenom, telephone, localite, operation_id, user_id) VALUES (?, ?, ?, ?, ?, ?)',
+        [nom_famille.toUpperCase(), prenom, telephone || '', localite || '', operation_id || null, req.userId],
         function(err) {
             if (err) {
                 res.status(500).json({ error: err.message });
                 return;
             }
-            res.json({ id: this.lastID, nom_famille, prenom, telephone, operation_id });
+            res.json({ id: this.lastID, nom_famille, prenom, telephone, localite, operation_id });
         }
     );
 });
 
-app.put('/api/employes/:id', (req, res) => {
-    const { nom_famille, prenom, telephone, operation_id } = req.body;
+app.put('/api/employes/:id', verifyToken, (req, res) => {
+    const { nom_famille, prenom, telephone, localite, operation_id } = req.body;
     const { id } = req.params;
     db.run(
-        'UPDATE employes SET nom_famille = ?, prenom = ?, telephone = ?, operation_id = ? WHERE id = ?',
-        [nom_famille.toUpperCase(), prenom, telephone || '', operation_id || null, id],
+        'UPDATE employes SET nom_famille = ?, prenom = ?, telephone = ?, localite = ?, operation_id = ? WHERE id = ? AND user_id = ?',
+        [nom_famille.toUpperCase(), prenom, telephone || '', localite || '', operation_id || null, id, req.userId],
         function(err) {
             if (err) {
                 res.status(500).json({ error: err.message });
                 return;
             }
-            res.json({ id, nom_famille, prenom, telephone, operation_id });
+            res.json({ id, nom_famille, prenom, telephone, localite, operation_id });
         }
     );
 });
 
-app.delete('/api/employes/:id', (req, res) => {
+app.delete('/api/employes/:id', verifyToken, (req, res) => {
     const { id } = req.params;
-    db.run('DELETE FROM affectations WHERE employe_id = ?', [id], (err) => {
+    db.run('DELETE FROM affectations WHERE employe_id = ? AND user_id = ?', [id, req.userId], (err) => {
         if (err) {
             res.status(500).json({ error: err.message });
             return;
         }
-        db.run('DELETE FROM employes WHERE id = ?', [id], function(err) {
+        db.run('DELETE FROM employes WHERE id = ? AND user_id = ?', [id, req.userId], function(err) {
             if (err) {
                 res.status(500).json({ error: err.message });
                 return;
@@ -241,7 +389,7 @@ app.delete('/api/employes/:id', (req, res) => {
 });
 
 // ==================== PRESENCES ====================
-app.get('/api/presences', (req, res) => {
+app.get('/api/presences', verifyToken, (req, res) => {
     const { date, section_id, operation_id } = req.query;
     
     if (!date || !section_id) {
@@ -251,18 +399,20 @@ app.get('/api/presences', (req, res) => {
     
     let query = `
         SELECT e.id, e.nom_famille, e.prenom, o.nom as operation, 
-               e.telephone, a.present, a.mission, a.motif,
+               e.telephone, e.localite, a.present, a.mission, a.motif,
                a.id as affectation_id
         FROM employes e
         LEFT JOIN operations o ON e.operation_id = o.id
         LEFT JOIN affectations a ON e.id = a.employe_id 
             AND a.date = ? 
             AND a.section_id = ?
+            AND a.user_id = ?
+        WHERE e.user_id = ?
     `;
-    let params = [date, section_id];
+    let params = [date, section_id, req.userId, req.userId];
     
     if (operation_id) {
-        query += ' WHERE e.operation_id = ?';
+        query += ' AND e.operation_id = ?';
         params.push(operation_id);
     }
     
@@ -277,12 +427,12 @@ app.get('/api/presences', (req, res) => {
     });
 });
 
-app.post('/api/presences', (req, res) => {
-    const { employe_id, date, section_id, present, mission, motif } = req.body;
+app.post('/api/presences', verifyToken, (req, res) => {
+    const { employe_id, date, section_id, present, mission, motif, localite } = req.body;
     
     db.get(
-        'SELECT id FROM affectations WHERE employe_id = ? AND date = ? AND section_id = ?',
-        [employe_id, date, section_id],
+        'SELECT id FROM affectations WHERE employe_id = ? AND date = ? AND section_id = ? AND user_id = ?',
+        [employe_id, date, section_id, req.userId],
         (err, row) => {
             if (err) {
                 res.status(500).json({ error: err.message });
@@ -291,26 +441,26 @@ app.post('/api/presences', (req, res) => {
             
             if (row) {
                 db.run(
-                    'UPDATE affectations SET present = ?, mission = ?, motif = ? WHERE id = ?',
-                    [present ? 1 : 0, mission || '', motif || '', row.id],
+                    'UPDATE affectations SET present = ?, mission = ?, motif = ?, localite = ? WHERE id = ?',
+                    [present ? 1 : 0, mission || '', motif || '', localite || '', row.id],
                     function(err) {
                         if (err) {
                             res.status(500).json({ error: err.message });
                             return;
                         }
-                        res.json({ id: row.id, employe_id, date, present, mission, motif });
+                        res.json({ id: row.id, employe_id, date, present, mission, motif, localite });
                     }
                 );
             } else {
                 db.run(
-                    'INSERT INTO affectations (employe_id, date, present, mission, motif, section_id) VALUES (?, ?, ?, ?, ?, ?)',
-                    [employe_id, date, present ? 1 : 0, mission || '', motif || '', section_id],
+                    'INSERT INTO affectations (employe_id, date, present, mission, motif, localite, section_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    [employe_id, date, present ? 1 : 0, mission || '', motif || '', localite || '', section_id, req.userId],
                     function(err) {
                         if (err) {
                             res.status(500).json({ error: err.message });
                             return;
                         }
-                        res.json({ id: this.lastID, employe_id, date, present, mission, motif });
+                        res.json({ id: this.lastID, employe_id, date, present, mission, motif, localite });
                     }
                 );
             }
@@ -318,10 +468,10 @@ app.post('/api/presences', (req, res) => {
     );
 });
 
-app.post('/api/presences/mark-all', (req, res) => {
+app.post('/api/presences/mark-all', verifyToken, (req, res) => {
     const { date, section_id, present } = req.body;
     
-    db.all('SELECT id FROM employes', [], (err, employes) => {
+    db.all('SELECT id FROM employes WHERE user_id = ?', [req.userId], (err, employes) => {
         if (err) {
             res.status(500).json({ error: err.message });
             return;
@@ -330,8 +480,8 @@ app.post('/api/presences/mark-all', (req, res) => {
         let completed = 0;
         employes.forEach(emp => {
             db.get(
-                'SELECT id FROM affectations WHERE employe_id = ? AND date = ? AND section_id = ?',
-                [emp.id, date, section_id],
+                'SELECT id FROM affectations WHERE employe_id = ? AND date = ? AND section_id = ? AND user_id = ?',
+                [emp.id, date, section_id, req.userId],
                 (err, row) => {
                     if (row) {
                         db.run(
@@ -346,8 +496,8 @@ app.post('/api/presences/mark-all', (req, res) => {
                         );
                     } else {
                         db.run(
-                            'INSERT INTO affectations (employe_id, date, present, section_id) VALUES (?, ?, ?, ?)',
-                            [emp.id, date, present ? 1 : 0, section_id],
+                            'INSERT INTO affectations (employe_id, date, present, section_id, user_id) VALUES (?, ?, ?, ?, ?)',
+                            [emp.id, date, present ? 1 : 0, section_id, req.userId],
                             (err) => {
                                 completed++;
                                 if (completed === employes.length) {
@@ -367,18 +517,18 @@ app.post('/api/presences/mark-all', (req, res) => {
 });
 
 // ==================== STATS ====================
-app.get('/api/stats', (req, res) => {
+app.get('/api/stats', verifyToken, (req, res) => {
     const { date, section_id } = req.query;
     
-    db.get('SELECT COUNT(*) as total FROM employes', [], (err, totalRow) => {
+    db.get('SELECT COUNT(*) as total FROM employes WHERE user_id = ?', [req.userId], (err, totalRow) => {
         if (err) {
             res.status(500).json({ error: err.message });
             return;
         }
         
         db.get(
-            'SELECT COUNT(*) as presents FROM affectations WHERE date = ? AND section_id = ? AND present = 1',
-            [date, section_id],
+            'SELECT COUNT(*) as presents FROM affectations WHERE date = ? AND section_id = ? AND user_id = ? AND present = 1',
+            [date, section_id, req.userId],
             (err, presentRow) => {
                 if (err) {
                     res.status(500).json({ error: err.message });
@@ -394,13 +544,15 @@ app.get('/api/stats', (req, res) => {
                     SELECT o.nom, COUNT(e.id) as total,
                            SUM(CASE WHEN a.present = 1 THEN 1 ELSE 0 END) as presents
                     FROM operations o
-                    LEFT JOIN employes e ON o.id = e.operation_id
+                    LEFT JOIN employes e ON o.id = e.operation_id AND e.user_id = ?
                     LEFT JOIN affectations a ON e.id = a.employe_id 
                         AND a.date = ? 
                         AND a.section_id = ?
+                        AND a.user_id = ?
+                    WHERE o.user_id = ?
                     GROUP BY o.id
                     ORDER BY o.nom
-                `, [date, section_id], (err, operations) => {
+                `, [req.userId, date, section_id, req.userId, req.userId], (err, operations) => {
                     if (err) {
                         res.status(500).json({ error: err.message });
                         return;
@@ -412,9 +564,10 @@ app.get('/api/stats', (req, res) => {
                         LEFT JOIN affectations a ON e.id = a.employe_id 
                             AND a.date = ? 
                             AND a.section_id = ?
-                        WHERE a.present = 0 OR a.present IS NULL
+                            AND a.user_id = ?
+                        WHERE e.user_id = ? AND (a.present = 0 OR a.present IS NULL)
                         ORDER BY e.nom_famille, e.prenom
-                    `, [date, section_id], (err, absences) => {
+                    `, [date, section_id, req.userId, req.userId], (err, absences) => {
                         res.json({
                             total,
                             presents,
@@ -431,17 +584,17 @@ app.get('/api/stats', (req, res) => {
 });
 
 // ==================== HISTORIQUE ====================
-app.get('/api/historique', (req, res) => {
+app.get('/api/historique', verifyToken, (req, res) => {
     const { date_debut, date_fin, section_id } = req.query;
     
     let query = `
-        SELECT h.id, h.date, s.nom as section, h.contenu, 
+        SELECT h.id, h.date, s.nom as section, h.contenu, h.format,
                'historique' as source, h.created_at
         FROM historique_spa h
         LEFT JOIN sections s ON h.section_id = s.id
-        WHERE 1=1
+        WHERE h.user_id = ?
     `;
-    let params = [];
+    let params = [req.userId];
     
     if (date_debut && date_fin) {
         query += ' AND h.date BETWEEN ? AND ?';
@@ -461,19 +614,18 @@ app.get('/api/historique', (req, res) => {
             return;
         }
         
-        // Ajouter les stats pour chaque entrée
         rows.forEach(row => {
-            const lines = row.contenu.split('\n');
+            const lines = row.contenu?.split('\n') || [];
             row.total = 0;
             row.presents = 0;
             row.absents = 0;
             
             lines.forEach(line => {
-                if (line.includes('EFFECTIF THÉORIQUE:')) {
+                if (line.includes('Effectif total:')) {
                     row.total = parseInt(line.split(':')[1]) || 0;
-                } else if (line.includes('PRÉSENTS:')) {
+                } else if (line.includes('Présents:')) {
                     row.presents = parseInt(line.split(':')[1]) || 0;
-                } else if (line.includes('ABSENTS:')) {
+                } else if (line.includes('Absents:')) {
                     row.absents = parseInt(line.split(':')[1]) || 0;
                 }
             });
@@ -483,35 +635,35 @@ app.get('/api/historique', (req, res) => {
     });
 });
 
-app.post('/api/historique', (req, res) => {
-    const { date, section_id, contenu } = req.body;
+app.post('/api/historique', verifyToken, (req, res) => {
+    const { date, section_id, contenu, format } = req.body;
     
     db.get(
-        'SELECT id FROM historique_spa WHERE date = ? AND section_id = ?',
-        [date, section_id],
+        'SELECT id FROM historique_spa WHERE date = ? AND section_id = ? AND user_id = ?',
+        [date, section_id, req.userId],
         (err, row) => {
             if (row) {
                 db.run(
-                    'UPDATE historique_spa SET contenu = ?, created_at = CURRENT_TIMESTAMP WHERE id = ?',
-                    [contenu, row.id],
+                    'UPDATE historique_spa SET contenu = ?, format = ?, created_at = CURRENT_TIMESTAMP WHERE id = ?',
+                    [contenu, format || 'txt', row.id],
                     function(err) {
                         if (err) {
                             res.status(500).json({ error: err.message });
                             return;
                         }
-                        res.json({ id: row.id, date, section_id, contenu });
+                        res.json({ id: row.id, date, section_id, contenu, format });
                     }
                 );
             } else {
                 db.run(
-                    'INSERT INTO historique_spa (date, section_id, contenu) VALUES (?, ?, ?)',
-                    [date, section_id, contenu],
+                    'INSERT INTO historique_spa (date, section_id, contenu, format, user_id) VALUES (?, ?, ?, ?, ?)',
+                    [date, section_id, contenu, format || 'txt', req.userId],
                     function(err) {
                         if (err) {
                             res.status(500).json({ error: err.message });
                             return;
                         }
-                        res.json({ id: this.lastID, date, section_id, contenu });
+                        res.json({ id: this.lastID, date, section_id, contenu, format });
                     }
                 );
             }
@@ -519,9 +671,9 @@ app.post('/api/historique', (req, res) => {
     );
 });
 
-app.delete('/api/historique/:id', (req, res) => {
+app.delete('/api/historique/:id', verifyToken, (req, res) => {
     const { id } = req.params;
-    db.run('DELETE FROM historique_spa WHERE id = ?', [id], function(err) {
+    db.run('DELETE FROM historique_spa WHERE id = ? AND user_id = ?', [id, req.userId], function(err) {
         if (err) {
             res.status(500).json({ error: err.message });
             return;
@@ -531,10 +683,10 @@ app.delete('/api/historique/:id', (req, res) => {
 });
 
 // ==================== EXPORT ====================
-app.get('/api/export', (req, res) => {
+app.get('/api/export', verifyToken, (req, res) => {
     const { format, date, section_id } = req.query;
     
-    db.get('SELECT nom FROM sections WHERE id = ?', [section_id], (err, section) => {
+    db.get('SELECT nom FROM sections WHERE id = ? AND user_id = ?', [section_id, req.userId], (err, section) => {
         if (err || !section) {
             res.status(404).json({ error: 'Section non trouvée' });
             return;
@@ -542,15 +694,16 @@ app.get('/api/export', (req, res) => {
         
         db.all(`
             SELECT o.nom as operation, e.nom_famille, e.prenom,
-                   a.present, a.mission, a.motif, e.telephone
-            FROM operations o
-            LEFT JOIN employes e ON o.id = e.operation_id
+                   a.present, a.mission, a.motif, a.localite, e.telephone
+            FROM employes e
+            LEFT JOIN operations o ON e.operation_id = o.id
             LEFT JOIN affectations a ON e.id = a.employe_id 
                 AND a.date = ? 
                 AND a.section_id = ?
-            WHERE o.id IN (SELECT DISTINCT operation_id FROM employes WHERE operation_id IS NOT NULL)
+                AND a.user_id = ?
+            WHERE e.user_id = ?
             ORDER BY o.nom, e.nom_famille, e.prenom
-        `, [date, section_id], (err, data) => {
+        `, [date, section_id, req.userId, req.userId], (err, data) => {
             
             let content = `SPA du ${date} - ${section.nom}\n\n`;
             
@@ -559,6 +712,7 @@ app.get('/api/export', (req, res) => {
                 content += `${row.nom_famille} ${row.prenom} [${row.operation || 'Sans opération'}] ${status}\n`;
                 if (row.mission) content += `   Mission: ${row.mission}\n`;
                 if (row.motif && !row.present) content += `   Motif: ${row.motif}\n`;
+                if (row.localite) content += `   Localité: ${row.localite}\n`;
             });
             
             res.setHeader('Content-Type', 'text/plain');
@@ -568,8 +722,15 @@ app.get('/api/export', (req, res) => {
     });
 });
 
+// Route test
+app.get('/api/health', (req, res) => {
+    res.json({ status: 'OK', message: 'Serveur opérationnel' });
+});
+
 // Démarrage du serveur
 app.listen(PORT, '0.0.0.0', () => {
     console.log(`✅ Serveur démarré sur http://localhost:${PORT}`);
-    console.log(`📱 Pour tester: http://localhost:${PORT}/api/health`);
+    console.log(`📱 Routes d'authentification:`);
+    console.log(`   POST /api/register - Inscription (section_nom + password)`);
+    console.log(`   POST /api/login - Connexion (section_nom + password)`);
 });
